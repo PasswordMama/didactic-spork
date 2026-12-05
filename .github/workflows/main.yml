@@ -1,0 +1,73 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract zip
+        id: extract
+        run: |
+          zip=$(find . -maxdepth 1 -iname '*.zip' | sort -V | tail -n 1)
+          if [ -z "$zip" ]; then
+            echo "error: no .zip file found in the repository's main folder"
+            exit 1
+          fi
+          unzip -o -q "$zip" -d extracted
+          gradle_file=$(find extracted -name build.gradle | head -n 1)
+          if [ -z "$gradle_file" ]; then
+            echo "error: build.gradle not found inside the zip"
+            exit 1
+          fi
+          echo "dir=$(dirname "$gradle_file")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.8.2"
+
+      - name: Add download mirror
+        run: |
+          cat > "$RUNNER_TEMP/mirror.gradle" <<'EOF'
+          def central = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          beforeSettings { settings ->
+              settings.pluginManagement.repositories.maven { url = central }
+          }
+          allprojects {
+              buildscript.repositories.maven { url = central }
+              repositories.maven { url = central }
+          }
+          EOF
+
+      - name: Build mod
+        working-directory: ${{ steps.extract.outputs.dir }}
+        run: |
+          for attempt in 1 2 3; do
+            if gradle build -I "$RUNNER_TEMP/mirror.gradle" > build-log.txt 2>&1; then
+              cat build-log.txt
+              exit 0
+            fi
+            cat build-log.txt
+            if ! grep -q "status code 429" build-log.txt; then exit 1; fi
+            sleep 90
+          done
+          exit 1
+
+      - name: Show errors
+        if: failure()
+        run: |
+          log="${{ steps.extract.outputs.dir }}/build-log.txt"
+          if [ -f "$log" ]; then
+            grep -A15 -E "What went wrong|error:" "$log" | head -n 80
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: norender-jar
+          path: ${{ steps.extract.outputs.dir }}/build/libs/*.jar
+          if-no-files-found: error
